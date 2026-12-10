@@ -10,6 +10,8 @@ import asyncio
 import os
 import uuid
 import tempfile
+import ollama
+from ollama import AsyncClient
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -19,6 +21,12 @@ intents.guilds = True
 client = discord.Client(intents=intents)
 Privacy_Voice_Channel_ID = 1564979389345562756
 temp_channels = {}
+
+model = "qwen2.5:0.5b"
+system_prompt = '''
+    You are a assistant or user help in discord. You can talk or give some advice for user anytime they want.
+    You must to response them clearly and can response in every languages. Your name is StrikerX Bot
+'''
 
 def scan_paper_image(input_path: str, output_path: str) -> bool:
     img = cv2.imread(input_path)
@@ -124,7 +132,19 @@ async def on_member_join(member):
 @client.event
 async def on_message(message):
     if message.author == client.user:
-            return
+        return
+    if client.user in message.mentions:
+        async with message.channel.typing():
+            response = await AsyncClient().chat(
+                model=model,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": message.content},
+                ],
+            )
+            text = response["message"]["content"]
+            for i in range(0, len(text), 2000):
+                await message.channel.send(text[i : i + 2000])
     if message.content.startswith('-bye'):
         await message.channel.send("Goodbye! I will see you later!")
         return
@@ -189,8 +209,7 @@ async def on_message(message):
         if not attachment.content_type or not attachment.content_type.startswith("image/"):
             await message.reply("ไฟล์ที่แนบมาไม่ใช่รูปภาพครับ")
             return
-
-        # ใช้ uuid เพื่อไม่ให้ไฟล์ซ้ำกันเมื่อมีคนใช้งานพร้อมกันหลายคน
+        
         job_id = uuid.uuid4().hex
         input_path = os.path.join(tempfile.gettempdir(), f"input_{job_id}.jpg")
         output_path = os.path.join(tempfile.gettempdir(), f"scan_{job_id}.png")
