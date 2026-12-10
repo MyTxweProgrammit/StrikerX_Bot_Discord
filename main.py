@@ -4,6 +4,12 @@ import pymupdf
 import io
 from datetime import date
 from server import server_on
+import cv2
+import numpy as np
+import asyncio
+import os
+import uuid
+import tempfile
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -13,6 +19,63 @@ intents.guilds = True
 client = discord.Client(intents=intents)
 Privacy_Voice_Channel_ID = 1564979389345562756
 temp_channels = {}
+
+def scan_paper_image(input_path: str, output_path: str) -> bool:
+    img = cv2.imread(input_path)
+    if img is None:
+        return False
+
+    img_area = img.shape[0] * img.shape[1]
+
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    blur = cv2.GaussianBlur(gray, (5, 5), 0)
+    edges = cv2.Canny(blur, 50, 150)
+    edges = cv2.dilate(edges, None, iterations=1)
+
+    shapes, _ = cv2.findContours(
+        edges, cv2.RETR_EXTERNAL,
+        cv2.CHAIN_APPROX_SIMPLE
+    )
+    shapes = sorted(shapes, key=cv2.contourArea, reverse=True)
+
+    page = None
+    for shape in shapes:
+        # ข้ามกรอบเล็กเกินไป
+        if cv2.contourArea(shape) < img_area * 0.1:
+            continue
+
+        length = cv2.arcLength(shape, True)
+        eps = 0.02 * length
+        corners = cv2.approxPolyDP(shape, eps, True)
+        if len(corners) == 4:
+            page = corners.reshape(4, 2)
+            break
+
+    if page is None:
+        return False
+
+    total = page.sum(axis=1)
+    diff = np.diff(page, axis=1)
+    top_left = page[total.argmin()]
+    bottom_right = page[total.argmax()]
+    top_right = page[diff.argmin()]
+    bottom_left = page[diff.argmax()]
+    corners = np.float32([top_left, top_right, bottom_right, bottom_left])
+
+    w, h = 800, 1100
+    flat = np.float32([[0, 0], [w, 0], [w, h], [0, h]])
+    matrix = cv2.getPerspectiveTransform(corners, flat)
+    scan = cv2.warpPerspective(img, matrix, (w, h))
+
+    scan = cv2.cvtColor(scan, cv2.COLOR_BGR2GRAY)
+    # ลดค่า C จาก 12 เป็น 6 เพื่อไม่ให้ตัวหนังสือจางหาย
+    scan = cv2.adaptiveThreshold(
+        scan, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+        cv2.THRESH_BINARY, 21, 6
+    )
+    scan = scan[8:-8, 8:-8]
+    cv2.imwrite(output_path, scan)
+    return True
 
 async def create_private_channel(member):
     if member.bot:
@@ -117,6 +180,34 @@ async def on_message(message):
         except discord.Forbidden:
             await message.channel.send("Bot don't have a high enough role to change it.")
         return
+    if message.content.startswith("-paper"):
+        if not message.attachments:
+            await message.reply("กรุณาแนบรูปภาพกระดาษมาพร้อมกับคำสั่ง `-paper` ด้วยครับ")
+            return
+
+        attachment = message.attachments[0]
+        if not attachment.content_type or not attachment.content_type.startswith("image/"):
+            await message.reply("ไฟล์ที่แนบมาไม่ใช่รูปภาพครับ")
+            return
+
+        # ใช้ uuid เพื่อไม่ให้ไฟล์ซ้ำกันเมื่อมีคนใช้งานพร้อมกันหลายคน
+        job_id = uuid.uuid4().hex
+        input_path = os.path.join(tempfile.gettempdir(), f"input_{job_id}.jpg")
+        output_path = os.path.join(tempfile.gettempdir(), f"scan_{job_id}.png")
+
+        try:
+            await attachment.save(input_path)
+            success = await asyncio.to_thread(scan_paper_image, input_path, output_path)
+
+            if not success or not os.path.exists(output_path):
+                await message.reply("หาขอบกระดาษ 4 มุมไม่เจอ ลองถ่ายใหม่ให้เห็นขอบกระดาษชัดเจนและพื้นหลังตัดกับกระดาษครับ")
+                return
+
+            await message.reply(file=discord.File(output_path, filename="scan.png"))
+        finally:
+            for path in (input_path, output_path):
+                if os.path.exists(path):
+                    os.remove(path)
     if message.content.startswith('-pdf-to-image'):
         parts = message.content.split()  
         if message.attachments and message.attachments[0].filename.endswith('.pdf') and len(parts) > 1 and parts[1].isdigit():
